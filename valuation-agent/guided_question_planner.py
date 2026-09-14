@@ -1954,6 +1954,7 @@ def _evidence_by_reference(items: list[dict[str, Any]]) -> dict[str, dict[str, A
 
 def _evidence_reference(item: dict[str, Any]) -> dict[str, Any]:
     return {
+        "evidence_id": _string(item.get("evidence_id") or item.get("id")),
         "claim": _evidence_text(item),
         "source_title": _source_title(item),
         "source_url": _source_url(item),
@@ -1961,6 +1962,11 @@ def _evidence_reference(item: dict[str, Any]) -> dict[str, Any]:
         "evidence_type": _string(item.get("evidence_type") or item.get("evidenceType") or item.get("source_type") or item.get("sourceType")),
         "driver": _evidence_driver(item),
         "confidence": _confidence(item),
+        "model_action": _string(item.get("model_action") or item.get("modelAction")),
+        "allowed_to_affect_autonomous_recalculation": (
+            item.get("allowed_to_affect_autonomous_recalculation") is True
+            or item.get("allowedToAffectAutonomousRecalculation") is True
+        ),
     }
 
 

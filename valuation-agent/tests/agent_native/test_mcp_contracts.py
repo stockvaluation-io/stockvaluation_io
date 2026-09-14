@@ -1903,6 +1903,11 @@ def test_autonomous_wacc_rejection_remains_in_force():
     assert result["isError"] is True
     assumptions = result["structuredContent"]["assumptions"]
     assert assumptions["unsupported"]["wacc"]["status"] == "scenario_only_in_autonomous_researched_mode"
+    report_context = result["structuredContent"]["reportContext"]
+    assert report_context["evidenceValidation"]["authoritative_for_model"] is False
+    assert report_context["evidenceValidation"]["rejected_evidence"]
+    assert report_context["rejectedEvidencePacket"]["evidence_items"]
+    assert "evidencePacket" not in report_context
     assert client.calls == []
 
 
@@ -2197,6 +2202,12 @@ def test_recalculate_maps_researched_baseline_policy_to_service_flag():
     assert assumptions["mapped"]["researchedBaselineMode"] is True
     assert client.calls[0][1]["researchedBaselineMode"] is True
     assert "request_policy" not in client.calls[0][1]
+    report_context = result["structuredContent"]["reportContext"]
+    assert report_context["schema_version"] == "report_context.v1"
+    assert report_context["evidencePacket"] == _valid_evidence_packet()
+    assert report_context["evidenceValidation"]["status"] == "valid_governed_evidence"
+    assert report_context["evidenceValidation"]["authoritative_for_model"] is True
+    assert report_context["assumptions"]["effective"] == assumptions["effective"]
 
 
 def test_recalculate_researched_baseline_without_segments_flags_baseline_state():
@@ -3304,7 +3315,7 @@ def test_report_reference_keeps_mechanical_value_out_of_default_report():
     assert "asks for audit/debug detail" in lower
 
 
-def test_report_reference_requires_audit_block_with_source_class_and_versions():
+def test_report_reference_keeps_audit_metadata_out_of_visible_spine():
     report = (
         Path(__file__).parents[2]
         / "skills"
@@ -3314,7 +3325,8 @@ def test_report_reference_requires_audit_block_with_source_class_and_versions():
     ).read_text()
     lower = report.lower()
 
-    assert "audit (gates from run state, evidence/guided status, source class, skill and service versions)" in lower
+    assert "bottom line, and sources" in lower
+    assert "compact audit block" not in lower
     assert '"source_class"' in lower
     assert '"skill_version"' in lower
     assert '"service_version"' in lower

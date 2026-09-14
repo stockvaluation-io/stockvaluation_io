@@ -275,16 +275,12 @@ def test_report_builder_omits_market_implied_section_instead_of_unavailable_tabl
     assert "Implied revenue growth" in markdown
 
 
-def test_report_builder_audit_block_carries_gates_and_assumption_sources():
+def test_report_builder_omits_audit_block_and_keeps_assumption_sources():
     build_report = _load("build_report")
     markdown = build_report.build_report_markdown(_report_data())
 
-    assert "## Audit" in markdown
-    assert "| Gate: evidence review | cleared approved |" in markdown
-    assert "| Gate: guided refinement | cleared applied |" in markdown
-    assert "| Source class | primary_filing |" in markdown
-    assert "| Skill version | 2.0.0-agent-native |" in markdown
-    assert "| Service version | 1.4.2 |" in markdown
+    assert "## Audit" not in markdown
+    assert "| Gate: evidence review |" not in markdown
 
     assert "## Key Assumptions" in markdown
     assert "| revenue growth | 34.1% | anchor:base |" in markdown
@@ -507,6 +503,11 @@ def test_html_renderer_builds_report_packet_from_structured_data():
     assert "25.0%" in html_text
     assert "margin needs about" in html_text
     assert "Valuation bridge" in html_text
+    assert '<div class="status-row">' not in html_text
+    assert '<span class="status-chip"' not in html_text
+    assert '<span class="metric-label">Case status</span>' not in html_text
+    assert '<span class="metric-note">valuation basis</span>' not in html_text
+    assert ">Audit<" not in html_text
 
 
 def test_report_builder_renders_selected_anchor_explanation():
@@ -579,7 +580,6 @@ def test_report_builder_emits_single_no_advice_line_and_range_view():
         "## Data Limits",
         "## Bottom Line",
         "## Sources",
-        "## Audit",
     ]
 
 
@@ -653,7 +653,7 @@ def test_report_builder_refuses_segment_economics_prose_when_segment_basis_is_in
     assert output["findings"] == [
         {
             "field": "prose.profitability",
-            "claim": "amazon_business_line",
+            "claim": "unsupported_segment_economics",
             "basis": "segment_evidence_insufficient",
         }
     ]
@@ -697,9 +697,11 @@ def test_report_builder_writes_markdown_and_faithful_html(tmp_path):
     html_text = (out_dir / "index.html").read_text(encoding="utf-8")
     assert output["browser_link"].startswith("file://")
     assert output["browser_opened"] is False
-    for heading in ("Valuation View", "Investment Thesis", "Framing Questions", "Business Story", "Guided Judgment", "Bottom Line", "Audit"):
+    for heading in ("Valuation View", "Investment Thesis", "Framing Questions", "Business Story", "Guided Judgment", "Bottom Line"):
         assert f"## {heading}" in markdown or heading in markdown
         assert heading in html_text
+    assert "## Audit" not in markdown
+    assert ">Audit<" not in html_text
     assert 'class="report-brief"' in html_text
     assert 'class="driver-grid"' in html_text
     assert "anchor:base" in html_text
@@ -763,7 +765,7 @@ def test_swatma_report_spine_has_case_status_weak_basis_and_monitor_list():
             "companyDTO": {
                 "price": 358.16,
                 "estimatedValuePerShare": 304.85,
-                "priceAsPercentageOfValue": 117.49,
+                "priceAsPercentageOfValue": 17.49,
             },
             "assumptionTransparency": {
                 "pricedInExpectations": {
@@ -798,7 +800,6 @@ def test_swatma_report_spine_has_case_status_weak_basis_and_monitor_list():
         "## Data Limits",
         "## What Would Change The View",
         "## Sources",
-        "## Audit",
     ):
         assert heading in markdown
     assert "Case status: **Evidence constrained base**." in markdown
@@ -806,13 +807,13 @@ def test_swatma_report_spine_has_case_status_weak_basis_and_monitor_list():
     assert "Can cloud growth lift consolidated margin" in markdown
     assert "(margin)" in markdown
     assert "Segment mapping is directional" in markdown
-    assert markdown.index("## Basis Warnings") < markdown.index("## Audit")
+    assert markdown.index("## Basis Warnings") < markdown.index("## Sources")
     assert "## Peer Comparison" not in markdown
     assert "## Scenario Cases" not in markdown
     assert "target price" not in markdown.lower()
 
 
-def test_report_builder_uses_revealed_thesis_over_conflicting_prose(tmp_path):
+def test_report_builder_uses_authored_synopsis_and_preserves_revealed_trail(tmp_path):
     build_report = _load("build_report")
     out_dir = tmp_path / "out"
     revealed = _revealed_thesis()
@@ -820,7 +821,8 @@ def test_report_builder_uses_revealed_thesis_over_conflicting_prose(tmp_path):
         revealedThesis=revealed,
         prose={
             **_report_data()["prose"],
-            "investment_thesis": "Fresh free-form thesis should not replace the recorded trail.",
+            "investment_thesis": "Recurring launch demand and improving connectivity economics support the selected growth and margin case, while execution remains the central limitation.",
+            "investment_thesis_decision_refs": ["semantic_growth_durability", "semantic_margin_path"],
             "framing_questions": ["Fresh free-form question should not render."],
             "what_would_change_the_view": "Fresh free-form falsifier should not render.",
         },
@@ -839,14 +841,15 @@ def test_report_builder_uses_revealed_thesis_over_conflicting_prose(tmp_path):
     report_data = json.loads((out_dir / "report_data.json").read_text(encoding="utf-8"))
     assert report_data["revealedThesis"] == revealed
     assert output["report_data"] == str(out_dir / "report_data.json")
-    assert "revenue growth: Recurring launch demand expands." in markdown
+    assert "Recurring launch demand and improving connectivity economics support" in markdown
     assert "Is launch demand recurring or pulled forward? (revenue growth)" in markdown
     assert "Recurring launch demand expands." in markdown
-    assert "user scenario override; mapped; revenue_growth; 34.08; low" in markdown
+    assert "User scenario override; Mapped; Revenue growth; 34.08; Low" in markdown
     assert "support: filing_launch_revenue" in markdown
     assert "caveats: Growth and margin both depend on satellite execution." in markdown
     assert "revenue growth: Renewals weaken." in markdown
-    assert "Fresh free-form" not in markdown
+    assert "Fresh free-form question" not in markdown
+    assert "Fresh free-form falsifier" not in markdown
 
 
 def test_report_builder_renders_fixed_unresolved_revealed_thesis_statement():
@@ -871,7 +874,7 @@ def test_report_builder_renders_fixed_unresolved_revealed_thesis_statement():
     markdown = build_report.build_report_markdown(data)
 
     assert "## Investment Thesis" in markdown
-    assert "The revealed thesis is unresolved because no guided framing answers were recorded." in markdown
+    assert "The company-specific thesis is incomplete." in markdown
     assert "The sample thesis is" not in markdown
 
 

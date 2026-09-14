@@ -249,6 +249,11 @@ def _output_schema() -> dict[str, Any]:
             "tool": {"type": "string"},
             "error": {"type": "object"},
             "revealedThesis": revealed_thesis_output_schema(),
+            "reportContext": {
+                "type": "object",
+                "description": "Validated report-only evidence context plus requested, mapped, unsupported, and effective assumptions. It grants no additional model authority.",
+                "additionalProperties": True,
+            },
         },
         "required": ["ok", "tool"],
         "additionalProperties": True,
@@ -3428,6 +3433,34 @@ def attach_valuation_audit_packet(
     payload["auditPacket"] = valuation_audit_packet_metadata(audit_validation)
     if not audit_validation.get("ok"):
         payload["auditPacket"]["validation_warnings"] = audit_validation.get("validation_warnings", [])
+    report_context = {
+        "schema_version": "report_context.v1",
+        "assumptions": {
+            "requested": copy.deepcopy(requested),
+            "mapped": copy.deepcopy(mapped),
+            "unsupported": copy.deepcopy(unsupported),
+            "effective": copy.deepcopy(effective),
+        },
+    }
+    validated_packet = _dict(evidence_packet.get("sanitized_packet"))
+    report_context["evidenceValidation"] = {
+        "status": evidence_packet.get("status"),
+        "authoritative_for_model": evidence_packet.get("ok") is True,
+        "governed_evidence": copy.deepcopy(evidence_packet.get("governed_evidence", [])),
+        "report_only_evidence": copy.deepcopy(evidence_packet.get("report_only_evidence", [])),
+        "rejected_evidence": copy.deepcopy(evidence_packet.get("rejected_evidence", [])),
+        "validation_warnings": copy.deepcopy(evidence_packet.get("validation_warnings", [])),
+    }
+    if evidence_packet.get("ok") is True and validated_packet:
+        # Reporting context is deliberately separate from mapped service
+        # inputs. Keeping it here preserves source claims and permission
+        # status without granting any additional authority to change math.
+        report_context["evidencePacket"] = copy.deepcopy(validated_packet)
+    elif validated_packet:
+        report_context["rejectedEvidencePacket"] = copy.deepcopy(validated_packet)
+    if revealed_thesis:
+        report_context["revealedThesis"] = copy.deepcopy(revealed_thesis)
+    payload["reportContext"] = sanitize_for_agent(report_context)
 
 
 def attach_scenario_book(

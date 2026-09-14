@@ -14,6 +14,12 @@ Every evidence item ties to exactly one driver: `revenue_growth`, `operating_mar
 - Do not cite search snippets as evidence; do not use uncited or undated evidence in judgment; do not bundle one source across all drivers; do not invent facts, numbers, or quotes.
 - The evidence-packet validator is the boundary: governed vs report-only vs rejected evidence comes from its result, not your impression.
 
+## Evidence To Causal Questions
+
+After validation, attempt an evidence-linked `framing_fork.v1` for each material supported driver. Ask what business mechanism could make the driver stronger or weaker. Give three genuinely different, non-numeric interpretations; cite exact supporting and opposing evidence ids; state the remaining gaps; and give each interpretation a falsifier. Do not turn a company name plus a generic growth or margin prompt into "company-specific" analysis. Do not force a question when the evidence cannot distinguish interpretations. The planner and service continue to own materiality, ordering, low/base/high anchors, and model mappings.
+
+Keep factual evidence separate from permission. A disclosed segment, product, customer group, or revenue amount can support report explanation even when it cannot change the model. It cannot support a segment forecast, margin, growth rate, or separate value unless the returned service assumptions also support that modeled claim.
+
 ## Autonomous Boundary
 
 Autonomous researched judgment may change only `revenue_cagr` (→ `revenue_growth`), `operating_margin` (target margin only), `sales_to_capital`, sector-level versions of those three, and source-backed R&D capitalization through the AccountingAndClaims validator. Everything else — WACC, terminal growth, tax, growth pattern, leases, options, NOLs, one-time charges, cash, debt, share count, market price, and any direct valuation output — is explain/flag only; the server rejects unsupported payloads. Bare R&D mentions or one-line R&D expense values are explain/flag only. `operating_margin_next_year` is scenario-only (guided or explicit); flag it as an unsupported blocker in autonomous mode.
@@ -46,3 +52,7 @@ If no governed change is allowed, write an evidence-constrained no-change case t
 - **Mechanical baseline** — internal-only scaffolding; visible only in explicit audit/debug detail.
 
 SEC filing facts are primary; external news is report-only context and must not override filing facts.
+
+## Report Handoff
+
+Carry the complete validated packet into report input, preserving evidence ids, source URLs and dates, factual claims, driver associations, `allowed_to_affect_autonomous_recalculation`, and `model_action`. Copying evidence into the report grants no new modeling authority. Author the visible thesis and ordered analysis sections from the selected interpretations plus final effective assumptions, cite contrary evidence, and name what would change the conclusion. Keep rejected evidence and missing support visible as limitations rather than silently dropping them.

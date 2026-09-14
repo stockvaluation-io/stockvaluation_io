@@ -303,9 +303,12 @@ def _series(container: dict, key: str) -> list[float]:
     return values
 
 
-def _series_points(container: dict, key: str, limit: int = 11) -> list[tuple[str, float]]:
+def _series_points(container: dict, key: str, last_projection_year: int | None = None) -> list[tuple[str, float]]:
     points: list[tuple[str, float]] = []
-    for index, value in enumerate(_list(container.get(key))[:limit]):
+    raw = _list(container.get(key))
+    if last_projection_year is not None:
+        raw = raw[: last_projection_year + 1]
+    for index, value in enumerate(raw):
         number = _number(value)
         if number is None:
             continue
@@ -471,29 +474,13 @@ def _valuation_text(data: dict) -> str:
     return _fmt_per_share(fallback, currency) if fallback is not None else ""
 
 
-def _status_chips(data: dict) -> str:
-    audit = _dict(data.get("audit"))
-    workflow = _dict(audit.get("workflow_state"))
-    gates = _dict(workflow.get("gates"))
-    chips: list[str] = []
-    for gate_key, label in (("evidence_review", "Evidence"), ("guided_refinement", "Guided")):
-        entry = _dict(gates.get(gate_key))
-        status = _text(entry.get("outcome")) or _text(entry.get("status")) or _text(audit.get(gate_key))
-        if status:
-            chips.append(f'<span class="status-chip">{html.escape(label)}: {html.escape(status.replace("_", " "))}</span>')
-    source_class = _text(audit.get("source_class"))
-    if source_class:
-        chips.append(f'<span class="status-chip source">{html.escape(source_class.replace("_", " "))}</span>')
-    return "\n".join(chips)
-
-
 def _framing_questions_html(data: dict) -> str:
     prose = _dict(data.get("prose"))
     revealed = _dict(data.get("revealedThesis") or data.get("revealed_thesis"))
     questions = revealed.get("framing_questions") if revealed.get("schema_version") == "revealed_thesis.v1" else None
-    if questions in (None, ""):
+    if not questions:
         questions = prose.get("framing_questions")
-    if questions in (None, ""):
+    if not questions:
         questions = data.get("framing_questions")
     cards: list[str] = []
     if isinstance(questions, str):
@@ -504,7 +491,7 @@ def _framing_questions_html(data: dict) -> str:
                 f"<p>{html.escape(text)}</p></article>"
             )
     elif isinstance(questions, list):
-        for item in questions[:5]:
+        for item in questions:
             if isinstance(item, dict):
                 question = _text(item.get("question"))
                 if not question:
@@ -575,6 +562,8 @@ def _basis_warning_items(data: dict) -> list[str]:
     deduped: list[str] = []
     for warning in warnings:
         clean = " ".join(warning.split())
+        if re.fullmatch(r"[a-z0-9]+(?:_[a-z0-9]+)+", clean):
+            clean = _human_label(clean)
         key = clean.lower()
         if clean and key not in seen:
             deduped.append(clean)
@@ -605,24 +594,30 @@ def _report_summary_html(markdown: str, data: dict, company: str | None, ticker:
     ticker_text = _text(data.get("ticker")) or _text(ticker)
     report_label = "StockValuation.io report" + (f" / {ticker_text}" if ticker_text else "")
     market_price = _market_price_value(data)
-    gap_pct = _number(company_dto.get("priceAsPercentageOfValue"))
-    if gap_pct is None:
-        gap_pct = _number(base_case.get("gapToMarketPct"))
+    market_to_value_gap_pct = _number(company_dto.get("priceAsPercentageOfValue"))
+    model_to_market_gap_pct = _number(base_case.get("gapToMarketPct"))
     value_per_share = _valuation_text(data)
     bottom_line = _section_text(markdown, "Bottom Line") or _section_text(markdown, "Business Story")
-    gap_note = "market versus model"
+    if market_to_value_gap_pct is not None:
+        gap_label = "Market premium/(discount)"
+        gap_note = "market price versus estimated value"
+        gap_pct = market_to_value_gap_pct
+        gap_tone = "negative" if gap_pct > 0 else "positive"
+    else:
+        gap_label = "Model premium/(discount)"
+        gap_note = "model value versus market price"
+        gap_pct = model_to_market_gap_pct
+        gap_tone = "positive" if gap_pct is not None and gap_pct > 0 else "negative"
     gap_text = f"{gap_pct:+,.2f}%" if gap_pct is not None else ""
     metrics = "\n".join(
         item
         for item in (
             _metric("Value/share", value_per_share, "returned case", "primary"),
             _metric("Market price", _fmt_per_share(market_price, currency), "returned price"),
-            _metric("Price gap", gap_text, gap_note, "negative" if gap_pct and gap_pct > 0 else "positive"),
-            _metric("Case status", _case_status_label(data), "valuation basis"),
+            _metric(gap_label, gap_text, gap_note, gap_tone),
         )
         if item
     )
-    chips = _status_chips(data)
     top_thesis = _section_text(markdown, "Investment Thesis")
     thesis_source = top_thesis or bottom_line
     thesis = _shorten(thesis_source, 330) if thesis_source else "The report connects business story, assumptions, valuation math, and data limits in one local artifact."
@@ -634,7 +629,6 @@ def _report_summary_html(markdown: str, data: dict, company: str | None, ticker:
     <p class="eyebrow">{html.escape(report_label)}</p>
     <h2>{html.escape(company_name)}</h2>
     <p class="brief-thesis">{html.escape(thesis)}</p>
-    <div class="status-row">{chips}</div>
   </div>
   <div class="value-card">
     <span class="metric-label">Value/share</span>
@@ -689,7 +683,7 @@ def _market_expectations_html(data: dict) -> str:
   <dl class="market-facts">
     <div><dt>Model value</dt><dd>{html.escape(model_value or "See report")}</dd></div>
     <div><dt>Market price</dt><dd>{html.escape(market_price or "See report")}</dd></div>
-    <div><dt>Base gap</dt><dd>{html.escape(gap or "See report")}</dd></div>
+    <div><dt>Model vs market</dt><dd>{html.escape(gap or "See report")}</dd></div>
   </dl>
   <div class="market-detail">{details}</div>
 </section>
@@ -699,6 +693,21 @@ def _market_expectations_html(data: dict) -> str:
 def _driver_cards_html(markdown: str, data: dict) -> str:
     prose = _dict(data.get("prose"))
     cards = []
+    analysis_sections = prose.get("analysis_sections")
+    if isinstance(analysis_sections, list):
+        for section in analysis_sections:
+            if not isinstance(section, dict):
+                continue
+            title = _text(section.get("title"))
+            body = _text(section.get("body"))
+            kind = _human_label(_text(section.get("kind"))) or "Business analysis"
+            if title and body:
+                cards.append(
+                    f'<article class="driver-card"><span>{html.escape(kind)}</span>'
+                    f'<h3>{html.escape(title)}</h3><p>{html.escape(_shorten(body, 230))}</p></article>'
+                )
+        if cards:
+            return '<section class="driver-grid" aria-label="Company analysis">' + "\n".join(cards) + "</section>"
     for key, title, label in (
         ("growth", "Growth", "Revenue path"),
         ("profitability", "Profitability", "Margin path"),
@@ -726,7 +735,6 @@ def _svg_line_chart(
 ) -> str:
     if len(points) < 2:
         return ""
-    points = points[:11]
     values = [value for _, value in points]
     width = 680
     height = 260
@@ -803,7 +811,12 @@ def _bridge_html(data: dict) -> str:
         '<div class="chart-header"><figcaption class="chart-title">Valuation bridge</figcaption>'
         f'<span class="chart-unit">{html.escape(_text(currency).upper() or "Currency")}</span></div>'
         + "\n".join(rendered)
-        + '<p class="chart-takeaway">The bridge shows how explicit cash flows, terminal value, cash, and debt reconcile toward returned equity value.</p>'
+        + '<p class="chart-takeaway">'
+        + html.escape(
+            _text(_dict(data.get("prose")).get("valuation_bridge_takeaway"))
+            or "The bridge shows how explicit cash flows, terminal value, cash, and debt reconcile toward returned equity value."
+        )
+        + "</p>"
         + "</figure>"
     )
 
@@ -894,9 +907,42 @@ def _visuals_html(data: dict) -> str:
     valuation = _valuation_output(data)
     financial = _dict(valuation.get("financialDTO"))
     currency = _currency(data)
-    revenue_points = _series_points(financial, "revenues")
+    projection_years_number = _number(valuation.get("projectionYears"))
+    if projection_years_number is None:
+        projection_years_number = _number(financial.get("projectionYears"))
+    projection_years = int(projection_years_number) if projection_years_number is not None else None
+    declared_last_year = _number(financial.get("lastProjectionYearIndex"))
+    returned_series = [
+        _list(financial.get(key))
+        for key in (
+            "revenues",
+            "revenueGrowthRate",
+            "ebitOperatingMargin",
+            "ebitOperatingIncome",
+            "fcff",
+            "pvFcff",
+        )
+        if _list(financial.get(key))
+    ]
+    returned_last_year = min((len(series) - 1 for series in returned_series), default=0)
+    horizon_candidates = [returned_last_year]
+    if declared_last_year is not None:
+        horizon_candidates.append(int(declared_last_year))
+    if projection_years is not None:
+        horizon_candidates.append(projection_years)
+    last_projection_year = min(horizon_candidates)
+    projection_takeaway = (
+        _text(_dict(data.get("prose")).get("projection_takeaway"))
+        or "The revenue path shows the base year and returned projection years used in the valuation."
+    )
+    if projection_years is not None and last_projection_year < projection_years:
+        projection_takeaway += (
+            f" Returned chart series cover through Year {last_projection_year} of the declared "
+            f"{projection_years}-year horizon."
+        )
+    revenue_points = _series_points(financial, "revenues", last_projection_year)
     revenue_unit, revenue_scale, revenue_suffix = _money_chart_unit([value for _, value in revenue_points], currency)
-    fcff_points = _series_points(financial, "fcff")
+    fcff_points = _series_points(financial, "fcff", last_projection_year)
     fcff_unit, fcff_scale, fcff_suffix = _money_chart_unit([value for _, value in fcff_points], currency)
     charts = [
         _svg_line_chart(
@@ -904,12 +950,12 @@ def _visuals_html(data: dict) -> str:
             revenue_points,
             "#20DF7F",
             revenue_unit,
-            "The revenue path shows the base year and returned projection years used in the valuation.",
+            projection_takeaway,
             lambda value: _format_scaled_money(value, currency, revenue_scale, revenue_suffix),
         ),
         _svg_line_chart(
             "Operating margin",
-            _series_points(financial, "ebitOperatingMargin"),
+            _series_points(financial, "ebitOperatingMargin", last_projection_year),
             "#F59E0B",
             "Percent",
             "The margin path shows whether the thesis depends on step-change profitability or gradual convergence.",
@@ -1103,27 +1149,6 @@ def build_html(
       color: var(--muted);
       font-size: 15px;
       margin: 0;
-    }}
-    .status-row {{
-      display: flex;
-      flex-wrap: wrap;
-      gap: 7px;
-      margin-top: 16px;
-    }}
-    .status-chip {{
-      border: 1px solid var(--line-strong);
-      border-radius: 5px;
-      padding: 3px 7px;
-      color: var(--muted);
-      background: var(--surface-2);
-      font-size: 10px;
-      font-weight: 800;
-      text-transform: uppercase;
-    }}
-    .status-chip.source {{
-      background: var(--accent-soft);
-      border-color: rgba(32, 223, 127, 0.28);
-      color: var(--accent);
     }}
     .value-card {{
       padding: 20px;

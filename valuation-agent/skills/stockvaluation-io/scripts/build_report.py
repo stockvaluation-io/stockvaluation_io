@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Assemble the StockValuation.io report from run data plus model prose.
 
-Code owns the structure: section order, data-populated tables, the single
-no-advice line, and the compact Audit block. The model only writes the named
+Code owns the structure: section order, data-populated tables, and the single
+no-advice line. The model only writes the named
 narrative prose fields. Sections without underlying data are omitted
 entirely — the builder never writes "Unavailable" filler. The prose linter
 runs before rendering and the builder refuses to render on error findings.
@@ -12,9 +12,13 @@ Input: one JSON file (or stdin) with:
   valuation: {point: {value_per_share, label?}} or
              {range: {low, high, unresolved_drivers: [...]}}
   prose: {investment_thesis, framing_questions, valuation_thesis,
+          analysis_sections?: [{id, kind, title, body, evidence_refs,
+                                 assumption_refs}],
           business_story, growth, profitability, reinvestment, risk,
-          terminal_value, sensitivity_takeaway, what_would_change_the_view,
-          bottom_line}
+          terminal_value, projection_takeaway, valuation_bridge_takeaway,
+          sensitivity_takeaway, what_would_change_the_view, bottom_line}
+  evidence_packet?: validated EvidencePacket preserved as reporting context
+  assumptions?: {requested, mapped, unsupported, effective}
   market_implied_diagnostics?: {rows: [{assumption, required_value, note?}]}
   key_assumptions?: [{driver, value, unit?, source}]  # source: anchor:<label>|user_input|service|segments:anchor:<label>|segments:user_input
   guided_judgment?: [{question, driver, answer, source?}]
@@ -42,16 +46,51 @@ NO_ADVICE_LINE = (
     "Educational analysis only. This is not financial advice."
 )
 
-OPENING_PROSE_SECTIONS = (
-    ("investment_thesis", "Investment Thesis"),
-)
-
 PROSE_SECTIONS = (
     ("business_story", "Business Story"),
     ("growth", "Growth"),
     ("profitability", "Profitability"),
     ("reinvestment", "Reinvestment"),
     ("risk", "Risk"),
+)
+
+ANALYSIS_SECTION_KINDS = frozenset(
+    {"business", "segment", "growth", "profitability", "reinvestment", "risk"}
+)
+
+ANALYSIS_SECTION_ID = re.compile(r"^[a-z][a-z0-9_-]{0,79}$")
+
+SEGMENT_MODEL_ASSUMPTION_REFS = frozenset(
+    {
+        "revenue_growth",
+        "operating_margin",
+        "target_operating_margin",
+        "sales_to_capital",
+        "sales_to_capital_years_1_to_5",
+        "sales_to_capital_years_6_to_10",
+        "segments",
+    }
+)
+
+SEGMENT_FORECAST_PATTERN = re.compile(
+    r"\b(?:forecast|project(?:ed|ion)?|target (?:margin|growth|revenue|value|cash flow)|"
+    r"intrinsic value|sum[- ]of[- ]the[- ]parts|"
+    r"segment value|segment margin|segment growth|cash flow)\b",
+    re.IGNORECASE,
+)
+
+CONSOLIDATED_SEGMENT_DISCLAIMER = re.compile(
+    r"\bconsolidated\b[\s\S]{0,500}\b(?:does not|not a|no separate|without)\b"
+    r"[\s\S]{0,160}\b(?:forecast|segment|margin|growth|value)\b",
+    re.IGNORECASE,
+)
+
+SYNOPSIS_STOP_WORDS = frozenset(
+    {
+        "about", "after", "against", "because", "between", "could", "from", "into",
+        "remain", "remains", "selected", "should", "than", "that", "the", "their", "this",
+        "through", "user", "with", "without",
+    }
 )
 
 
@@ -251,6 +290,288 @@ def _model_prose_items(data: dict) -> list[tuple[str, str]]:
     return items
 
 
+def _evidence_packet(data: dict) -> dict:
+    """Return the validated packet copied into reporting context.
+
+    Recalculation responses expose the packet inside assumptions metadata. The
+    report input may also promote it to a top-level field for readability.
+    None of these locations grants modeling permission; they are report-only
+    context after the valuation service has already decided what was applied.
+    """
+    report_context = _dict(data.get("reportContext") or data.get("report_context"))
+    assumptions = _dict(data.get("assumptions"))
+    metadata = _dict(assumptions.get("metadata"))
+    evidence_meta = _dict(metadata.get("evidence_packet"))
+    candidates = (
+        data.get("evidence_packet"),
+        data.get("evidencePacket"),
+        report_context.get("evidencePacket"),
+        report_context.get("evidence_packet"),
+        evidence_meta.get("sanitized_packet"),
+    )
+    for candidate in candidates:
+        if isinstance(candidate, dict) and candidate:
+            return candidate
+    return {}
+
+
+def _evidence_items_by_reference(data: dict) -> dict[str, dict]:
+    items = _list(_evidence_packet(data).get("evidence_items"))
+    by_reference: dict[str, dict] = {}
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        for key in ("evidence_id", "id", "source_url", "sourceUrl"):
+            reference = _text(item.get(key))
+            if reference:
+                by_reference[reference] = item
+    return by_reference
+
+
+def _assumption_buckets(data: dict) -> dict:
+    report_context = _dict(data.get("reportContext") or data.get("report_context"))
+    direct = data.get("assumptions")
+    if isinstance(direct, dict):
+        return direct
+    contextual = report_context.get("assumptions")
+    return contextual if isinstance(contextual, dict) else {}
+
+
+def _known_assumption_references(data: dict) -> set[str]:
+    refs: set[str] = set()
+    assumptions = _assumption_buckets(data)
+    for bucket in ("requested", "mapped", "unsupported", "effective"):
+        refs.update(_text(key) for key in _dict(assumptions.get(bucket)) if _text(key))
+    for item in _list(data.get("key_assumptions")):
+        if isinstance(item, dict) and _text(item.get("driver")):
+            refs.add(_text(item.get("driver")))
+    revealed = _revealed_thesis(data)
+    for decision in _list(revealed.get("decisions")):
+        if not isinstance(decision, dict):
+            continue
+        mapped = _dict(decision.get("mapped_effect"))
+        field = _text(mapped.get("field"))
+        driver = _text(decision.get("driver"))
+        if field:
+            refs.add(field)
+        if driver:
+            refs.add(driver)
+    return refs
+
+
+def _supported_assumption_references(data: dict) -> set[str]:
+    """Assumptions confirmed in the final effective bucket."""
+    return {
+        _text(key)
+        for key in _dict(_assumption_buckets(data).get("effective"))
+        if _text(key)
+    }
+
+
+def _synopsis_keywords(value: str) -> set[str]:
+    words = re.findall(r"[a-z]{4,}", value.lower())
+    return {
+        word[:-1] if word.endswith("s") and len(word) > 5 else word
+        for word in words
+        if word not in SYNOPSIS_STOP_WORDS
+    }
+
+
+def _synopsis_consistency_errors(data: dict, prose: dict) -> list[dict[str, str]]:
+    thesis = _revealed_thesis(data)
+    synopsis = _text(prose.get("investment_thesis"))
+    if _text(thesis.get("status")) != "resolved" or not synopsis:
+        return []
+    errors: list[dict[str, str]] = []
+    decisions = [
+        decision
+        for decision in _list(thesis.get("decisions"))
+        if isinstance(decision, dict) and _text(decision.get("framing_question"))
+    ]
+    expected_decision_refs = {
+        _text(decision.get("question_id")) for decision in decisions if _text(decision.get("question_id"))
+    }
+    raw_decision_refs = prose.get("investment_thesis_decision_refs")
+    decision_refs = set(_string_list(raw_decision_refs)) if isinstance(raw_decision_refs, list) else set()
+    if expected_decision_refs and decision_refs != expected_decision_refs:
+        errors.append(
+            {
+                "field": "prose.investment_thesis_decision_refs",
+                "reason": "must reference every visible selected decision exactly",
+            }
+        )
+
+    supported_assumptions = _supported_assumption_references(data)
+    expected_assumption_refs = {
+        _text(_dict(decision.get("mapped_effect")).get("field"))
+        for decision in decisions
+        if _text(_dict(decision.get("mapped_effect")).get("field")) in supported_assumptions
+    }
+    raw_assumption_refs = prose.get("investment_thesis_assumption_refs")
+    assumption_refs = set(_string_list(raw_assumption_refs)) if isinstance(raw_assumption_refs, list) else set()
+    if expected_assumption_refs and not expected_assumption_refs.issubset(assumption_refs):
+        errors.append(
+            {
+                "field": "prose.investment_thesis_assumption_refs",
+                "reason": "must reference every effective assumption used by the visible selected decisions",
+            }
+        )
+    unknown_assumptions = sorted(assumption_refs - supported_assumptions)
+    if unknown_assumptions:
+        errors.append(
+            {
+                "field": "prose.investment_thesis_assumption_refs",
+                "reason": f"unknown or non-effective assumption reference: {unknown_assumptions[0]}",
+            }
+        )
+
+    synopsis_words = _synopsis_keywords(synopsis)
+    for decision in decisions:
+        interpretation = _text(decision.get("selected_interpretation"))
+        interpretation_words = _synopsis_keywords(interpretation)
+        required_overlap = min(2, len(interpretation_words))
+        if interpretation and len(synopsis_words & interpretation_words) < required_overlap:
+            errors.append(
+                {
+                    "field": "prose.investment_thesis",
+                    "reason": "synopsis is not reconciled with selected interpretation: "
+                    + (_text(decision.get("question_id")) or _text(decision.get("driver")) or "guided decision"),
+                }
+            )
+    return errors
+
+
+def validate_report_structure(data: dict) -> list[dict[str, str]]:
+    """Validate new narrative fields before Markdown assembly."""
+    prose = _dict(data.get("prose"))
+    errors: list[dict[str, str]] = _synopsis_consistency_errors(data, prose)
+    for key in ("projection_takeaway", "valuation_bridge_takeaway"):
+        value = prose.get(key)
+        if value is not None and (not isinstance(value, str) or not value.strip()):
+            errors.append({"field": f"prose.{key}", "reason": "must be a non-empty string"})
+
+    raw_sections = prose.get("analysis_sections")
+    if raw_sections is None:
+        return errors
+    if not isinstance(raw_sections, list):
+        errors.append({"field": "prose.analysis_sections", "reason": "must be an array"})
+        return errors
+
+    evidence_by_reference = _evidence_items_by_reference(data)
+    evidence_refs = set(evidence_by_reference)
+    assumption_refs = _known_assumption_references(data)
+    supported_assumption_refs = _supported_assumption_references(data)
+    seen_ids: set[str] = set()
+    for index, raw in enumerate(raw_sections):
+        prefix = f"prose.analysis_sections[{index}]"
+        if not isinstance(raw, dict):
+            errors.append({"field": prefix, "reason": "must be an object"})
+            continue
+        required = {"id", "kind", "title", "body", "evidence_refs", "assumption_refs"}
+        missing = sorted(required - set(raw))
+        if missing:
+            errors.append({"field": prefix, "reason": f"missing required field: {missing[0]}"})
+            continue
+        section_id = _text(raw.get("id"))
+        kind = _text(raw.get("kind"))
+        title = _text(raw.get("title"))
+        body = _text(raw.get("body"))
+        if not ANALYSIS_SECTION_ID.fullmatch(section_id):
+            errors.append({"field": f"{prefix}.id", "reason": "must be a stable lowercase identifier"})
+        elif section_id in seen_ids:
+            errors.append({"field": f"{prefix}.id", "reason": "must be unique"})
+        seen_ids.add(section_id)
+        if kind not in ANALYSIS_SECTION_KINDS:
+            errors.append({"field": f"{prefix}.kind", "reason": "unsupported analysis section kind"})
+        if not title or len(title) > 160 or "\n" in str(raw.get("title")) or "|" in title:
+            errors.append({"field": f"{prefix}.title", "reason": "must be a single-line title of at most 160 characters"})
+        if not body:
+            errors.append({"field": f"{prefix}.body", "reason": "must be a non-empty string"})
+        elif re.search(r"^#{1,6}\s", body, flags=re.MULTILINE):
+            errors.append({"field": f"{prefix}.body", "reason": "must not inject Markdown headings"})
+
+        raw_evidence = raw.get("evidence_refs")
+        raw_assumptions = raw.get("assumption_refs")
+        if not isinstance(raw_evidence, list) or any(not _text(item) for item in raw_evidence):
+            errors.append({"field": f"{prefix}.evidence_refs", "reason": "must be an array of non-empty references"})
+            section_evidence: list[str] = []
+        else:
+            section_evidence = [_text(item) for item in raw_evidence]
+            unknown = sorted(set(section_evidence) - evidence_refs)
+            if unknown:
+                errors.append({"field": f"{prefix}.evidence_refs", "reason": f"unknown evidence reference: {unknown[0]}"})
+            for reference in sorted(set(section_evidence) & evidence_refs):
+                item = _dict(evidence_by_reference.get(reference))
+                source_url = _text(item.get("source_url") or item.get("sourceUrl"))
+                source_date = _text(item.get("source_date") or item.get("sourceDate"))
+                claim = _text(item.get("evidence_summary") or item.get("claim"))
+                driver = _text(item.get("driver"))
+                permission_is_explicit = (
+                    isinstance(item.get("allowed_to_affect_autonomous_recalculation"), bool)
+                    and bool(_text(item.get("model_action")))
+                )
+                if (
+                    not source_url.startswith(("http://", "https://"))
+                    or not re.fullmatch(r"\d{4}-\d{2}-\d{2}|unknown", source_date)
+                    or not claim
+                    or not driver
+                    or not permission_is_explicit
+                ):
+                    errors.append(
+                        {
+                            "field": f"{prefix}.evidence_refs",
+                            "reason": f"evidence reference lacks validated provenance or permission status: {reference}",
+                        }
+                    )
+        if not isinstance(raw_assumptions, list) or any(not _text(item) for item in raw_assumptions):
+            errors.append({"field": f"{prefix}.assumption_refs", "reason": "must be an array of non-empty references"})
+            section_assumptions: list[str] = []
+        else:
+            section_assumptions = [_text(item) for item in raw_assumptions]
+            unknown = sorted(set(section_assumptions) - assumption_refs)
+            if unknown:
+                errors.append({"field": f"{prefix}.assumption_refs", "reason": f"unknown assumption reference: {unknown[0]}"})
+
+        if _numeric_tokens(body) and not (section_evidence or section_assumptions):
+            errors.append({"field": f"{prefix}.body", "reason": "numerical prose requires evidence_refs or assumption_refs"})
+        if kind == "segment" and SEGMENT_FORECAST_PATTERN.search(f"{title} {body}"):
+            supported_segment_refs = supported_assumption_refs & SEGMENT_MODEL_ASSUMPTION_REFS
+            unsupported_section_assumptions = sorted(set(section_assumptions) - supported_segment_refs)
+            consolidated_explanation = bool(CONSOLIDATED_SEGMENT_DISCLAIMER.search(f"{title} {body}"))
+            segment_model_supported = (
+                "segments" in supported_segment_refs or not _segment_basis_insufficient(data)
+            )
+            segment_evidence_supported = any(
+                _text(
+                    _dict(evidence_by_reference.get(reference)).get("segment")
+                    or _dict(evidence_by_reference.get(reference)).get("segment_name")
+                    or _dict(evidence_by_reference.get(reference)).get("segmentName")
+                )
+                for reference in section_evidence
+            )
+            if (
+                not section_evidence
+                or not section_assumptions
+                or unsupported_section_assumptions
+                or (
+                    (not segment_model_supported or not segment_evidence_supported)
+                    and not consolidated_explanation
+                )
+            ):
+                detail = (
+                    f"; unsupported assumption reference: {unsupported_section_assumptions[0]}"
+                    if unsupported_section_assumptions
+                    else ""
+                )
+                errors.append(
+                    {
+                        "field": prefix,
+                        "reason": "modeled segment claims require both evidence_refs and supported assumption_refs" + detail,
+                    }
+                )
+    return errors
+
+
 def _remove_allowed_time_references(text: str) -> str:
     patterns = (
         r"\bQ[1-4]\b",
@@ -319,13 +640,11 @@ def validate_model_prose_numbers(data: dict) -> list[dict[str, str]]:
     return errors
 
 
-SEGMENT_ECONOMIC_CLAIM_PATTERNS: tuple[tuple[str, str], ...] = (
-    ("segment_mix", r"\b(segment mix|business mix|mix shift|mix-shift|higher-margin|lower-margin|margin profile)\b"),
-    ("amazon_business_line", r"\b(aws|seller services|marketplace|subscription growth|international retail|cloud economics)\b"),
-    ("microsoft_business_line", r"\b(azure|linkedin|office|windows|xbox|intelligent cloud)\b"),
-    ("alphabet_business_line", r"\b(google cloud|youtube|search advertising|search ads|other bets)\b"),
-    ("meta_business_line", r"\b(reality labs|family of apps|facebook|instagram|whatsapp)\b"),
-    ("disney_business_line", r"\b(parks and experiences|direct-to-consumer|linear networks|studio entertainment|espn)\b"),
+UNSUPPORTED_LEGACY_SEGMENT_CLAIM = re.compile(
+    r"\b(?:segment mix|business mix|mix shift|mix-shift|higher-margin|lower-margin|"
+    r"segment margin|segment growth|segment value|sum[- ]of[- ]the[- ]parts)\b|"
+    r"\beconomics\b.{0,80}\b(?:consolidated profit|segment profit|margin|growth|value)\b",
+    re.IGNORECASE,
 )
 
 
@@ -389,18 +708,32 @@ def _segment_basis_insufficient(data: dict) -> bool:
 def validate_model_prose_basis(data: dict) -> list[dict[str, str]]:
     if not _segment_basis_insufficient(data):
         return []
+    prose = _dict(data.get("prose"))
+    if (
+        isinstance(prose.get("analysis_sections"), list)
+        and prose.get("analysis_sections")
+        and not validate_report_structure(data)
+    ):
+        # The structured path validates exact evidence and assumption
+        # references. Its synopsis and conclusion are reviewed against those
+        # sections as narrative, without reintroducing company-name regexes.
+        return []
     errors: list[dict[str, str]] = []
     for field, text in _model_prose_items(data):
-        for label, pattern in SEGMENT_ECONOMIC_CLAIM_PATTERNS:
-            if re.search(pattern, text, flags=re.IGNORECASE):
-                errors.append(
-                    {
-                        "field": field,
-                        "claim": label,
-                        "basis": "segment_evidence_insufficient",
-                    }
-                )
-                break
+        # Structured sections have exact evidence and assumption reference
+        # validation. Legacy free-form prose has no provenance fields, so it
+        # may describe the business but may not assert segment economics when
+        # the service reports an insufficient segment basis.
+        if field.startswith("prose.analysis_sections"):
+            continue
+        if UNSUPPORTED_LEGACY_SEGMENT_CLAIM.search(text):
+            errors.append(
+                {
+                    "field": field,
+                    "claim": "unsupported_segment_economics",
+                    "basis": "segment_evidence_insufficient",
+                }
+            )
     return errors
 
 
@@ -538,10 +871,18 @@ def _prose_text_section(prose: dict, key: str, heading: str) -> list[str]:
     return [f"## {heading}", "", body] if body else []
 
 
-def _revealed_investment_thesis_section(data: dict) -> list[str]:
+def _investment_thesis_section(data: dict, prose: dict) -> list[str]:
     thesis = _revealed_thesis(data)
-    body = _text(thesis.get("investment_thesis"))
-    return ["## Investment Thesis", "", body] if body else []
+    authored = _text(prose.get("investment_thesis"))
+    if authored and (not thesis or _text(thesis.get("status")) == "resolved"):
+        return ["## Investment Thesis", "", authored]
+    if thesis:
+        return [
+            "## Investment Thesis",
+            "",
+            "The company-specific thesis is incomplete. The selected interpretations and effective assumptions are preserved below, but no supported narrative synopsis was supplied.",
+        ]
+    return []
 
 
 def _framing_questions_section(data: dict, prose: dict) -> list[str]:
@@ -559,13 +900,21 @@ def _framing_questions_section(data: dict, prose: dict) -> list[str]:
             if driver:
                 detail = f"{detail} ({driver.replace('_', ' ')})"
             rows.append(f"{len(rows) + 1}. {detail}")
-        return ["## Framing Questions", ""] + rows if rows else []
+        if rows:
+            return ["## Framing Questions", ""] + rows
     questions = prose.get("framing_questions")
     if questions in (None, ""):
         questions = data.get("framing_questions")
     if isinstance(questions, str):
         body = _text(questions)
-        return ["## Framing Questions", "", body] if body else []
+        if not body:
+            return []
+        origin = (
+            "Author-supplied analysis; these questions were not recorded as guided user choices."
+            if revealed
+            else "Author-supplied analysis questions."
+        )
+        return ["## Framing Questions", "", origin, "", body]
     rows: list[str] = []
     if isinstance(questions, list):
         for index, item in enumerate(questions, start=1):
@@ -587,7 +936,12 @@ def _framing_questions_section(data: dict, prose: dict) -> list[str]:
                     rows.append(f"{index}. {question}")
     if not rows:
         return []
-    return ["## Framing Questions", ""] + rows
+    origin = (
+        "Author-supplied analysis; these questions were not recorded as guided user choices."
+        if revealed
+        else "Author-supplied analysis questions."
+    )
+    return ["## Framing Questions", "", origin, ""] + rows
 
 
 def _revealed_thesis_trail_section(data: dict) -> list[str]:
@@ -604,11 +958,11 @@ def _revealed_thesis_trail_section(data: dict) -> list[str]:
             continue
         mapping = _dict(decision.get("mapped_effect"))
         mapping_bits = [
-            _text(decision.get("model_action")),
-            _text(mapping.get("status")),
-            _text(mapping.get("field")),
+            _human_label(_text(decision.get("model_action"))),
+            _human_label(_text(mapping.get("status"))),
+            _human_label(_text(mapping.get("field"))),
             _render_value(mapping.get("value")),
-            _text(mapping.get("source")),
+            _human_label(_text(mapping.get("source"))),
         ]
         evidence_bits = []
         refs = _string_list(decision.get("supporting_evidence_refs"))
@@ -635,6 +989,101 @@ def _revealed_thesis_trail_section(data: dict) -> list[str]:
         return []
     return ["## Revealed Thesis Trail", ""] + _table(
         ["Question", "Selected interpretation", "Driver mapping", "Evidence and caveats"],
+        rows,
+    )
+
+
+def _assumption_reference_detail(data: dict, reference: str) -> str:
+    assumptions = _assumption_buckets(data)
+    unsupported = _dict(assumptions.get("unsupported"))
+    effective = _dict(assumptions.get("effective"))
+    requested = _dict(assumptions.get("requested"))
+    if reference in unsupported:
+        entry = _dict(unsupported.get(reference))
+        reason = _text(entry.get("status") or entry.get("reason") or entry.get("message"))
+        return f"{reference.replace('_', ' ')} — selected but not applied{f': {reason}' if reason else ''}"
+    if reference in effective:
+        return f"{reference.replace('_', ' ')} — effective {_render_value(effective[reference])}"
+    if reference in requested:
+        return f"{reference.replace('_', ' ')} — requested {_render_value(requested[reference])}; application not confirmed"
+    for item in _list(data.get("key_assumptions")):
+        if isinstance(item, dict) and _text(item.get("driver")) == reference:
+            value = _fmt_unit(item.get("value"), _text(item.get("unit")), _currency(data))
+            source = _text(item.get("source"))
+            suffix = "; ".join(part for part in (value, source) if part)
+            return f"{reference.replace('_', ' ')} — {suffix}" if suffix else reference.replace("_", " ")
+    return reference.replace("_", " ")
+
+
+def _analysis_sections(data: dict, prose: dict) -> list[list[str]]:
+    raw_sections = prose.get("analysis_sections")
+    if not isinstance(raw_sections, list):
+        return []
+    evidence = _evidence_items_by_reference(data)
+    rendered: list[list[str]] = []
+    for raw in raw_sections:
+        if not isinstance(raw, dict):
+            continue
+        title = _text(raw.get("title"))
+        body = _text(raw.get("body"))
+        if not title or not body:
+            continue
+        section = [f"## {title}", "", body]
+        evidence_notes: list[str] = []
+        for reference in _string_list(raw.get("evidence_refs")):
+            item = _dict(evidence.get(reference))
+            if not item:
+                continue
+            source_title = _text(item.get("source_title") or item.get("source_name")) or reference
+            source_url = _text(item.get("source_url") or item.get("sourceUrl"))
+            source_date = _text(item.get("source_date") or item.get("sourceDate"))
+            action = _text(item.get("model_action"))
+            permitted = item.get("allowed_to_affect_autonomous_recalculation")
+            permission = action or ("model-eligible" if permitted is True else "report-only")
+            source = f"[{source_title}]({source_url})" if source_url else source_title
+            note = " · ".join(part for part in (source, source_date, permission) if part)
+            evidence_notes.append(f"`{reference}` — {note}")
+        assumption_notes = [
+            _assumption_reference_detail(data, reference)
+            for reference in _string_list(raw.get("assumption_refs"))
+        ]
+        if evidence_notes:
+            section.extend(["", "Evidence: " + "; ".join(evidence_notes) + "."])
+        if assumption_notes:
+            section.extend(["", "Assumptions: " + "; ".join(assumption_notes) + "."])
+        rendered.append(section)
+    return rendered
+
+
+def _evidence_register_section(data: dict) -> list[str]:
+    packet = _evidence_packet(data)
+    rows: list[list[str]] = []
+    for item in _list(packet.get("evidence_items")):
+        if not isinstance(item, dict):
+            continue
+        reference = _text(item.get("evidence_id") or item.get("id") or item.get("source_url"))
+        claim = _text(item.get("evidence_summary") or item.get("claim"))
+        if not reference or not claim:
+            continue
+        source_title = _text(item.get("source_title") or item.get("source_name"))
+        source_url = _text(item.get("source_url") or item.get("sourceUrl"))
+        source = f"[{source_title or source_url}]({source_url})" if source_url else source_title
+        permission = _text(item.get("model_action"))
+        if not permission:
+            permission = "model-eligible" if item.get("allowed_to_affect_autonomous_recalculation") is True else "report-only"
+        rows.append(
+            [
+                reference,
+                _human_label(_text(item.get("driver"))),
+                claim,
+                " · ".join(part for part in (source, _text(item.get("source_date"))) if part),
+                permission,
+            ]
+        )
+    if not rows:
+        return []
+    return ["## Evidence Register", ""] + _table(
+        ["Evidence", "Driver", "Factual claim", "Source", "Model permission"],
         rows,
     )
 
@@ -915,8 +1364,17 @@ def _projection_walk_section(data: dict) -> list[str]:
     ebit = _series(financial, "ebitOperatingIncome")
     fcff = _series(financial, "fcff")
     pv_fcff = _series(financial, "pvFcff")
-    projection_years = int(_number(valuation.get("projectionYears")) or max(0, len(revenues) - 2))
-    max_year = min(projection_years, len(revenues) - 2, 10)
+    projection_years = int(
+        _number(valuation.get("projectionYears"))
+        or _number(financial.get("projectionYears"))
+        or max(0, len(revenues) - 2)
+    )
+    declared_last_year = _number(financial.get("lastProjectionYearIndex"))
+    returned_series = [series for series in (revenues, revenue_growth, margins, ebit, fcff, pv_fcff) if series]
+    available_last_year = min((len(series) - 1 for series in returned_series), default=-1)
+    if declared_last_year is not None:
+        available_last_year = min(available_last_year, int(declared_last_year))
+    max_year = min(projection_years, available_last_year)
     rows: list[list[str]] = []
     for year in range(0, max_year + 1):
         rows.append(
@@ -930,12 +1388,24 @@ def _projection_walk_section(data: dict) -> list[str]:
                 _fmt_money(pv_fcff[year] if year < len(pv_fcff) else None, currency),
             ]
         )
-    if len(rows) <= 1:
+    if not rows:
         return []
-    return ["## Projection Walk", ""] + _table(
+    lines = ["## Projection Walk", ""] + _table(
         ["Year", "Revenue", "Growth", "EBIT margin", "EBIT", "FCFF", "PV FCFF"],
         rows,
     )
+    prose = _dict(data.get("prose"))
+    takeaway = _text(prose.get("projection_takeaway"))
+    if takeaway:
+        lines.extend(["", takeaway])
+    if max_year < projection_years:
+        lines.extend(
+            [
+                "",
+                f"Projection coverage is partial: returned series support through Year {max_year}, while the service reports a {projection_years}-year horizon.",
+            ]
+        )
+    return lines
 
 
 def _valuation_bridge_section(data: dict) -> list[str]:
@@ -957,7 +1427,11 @@ def _valuation_bridge_section(data: dict) -> list[str]:
         ("Shares", company.get("numberOfShares"), "count"),
         ("Estimated value per share", company.get("estimatedValuePerShare"), "per_share"),
         ("Market price", company.get("price"), "per_share"),
-        ("Price as percent of value", company.get("priceAsPercentageOfValue"), "percent"),
+        (
+            "Market price premium/(discount) to estimated value",
+            company.get("priceAsPercentageOfValue"),
+            "percent",
+        ),
     ):
         if kind == "money":
             formatted = _fmt_money(value, currency)
@@ -973,7 +1447,11 @@ def _valuation_bridge_section(data: dict) -> list[str]:
             rows.append([label, formatted])
     if not rows:
         return []
-    return ["## Valuation Bridge", ""] + _table(["Item", "Value"], rows)
+    lines = ["## Valuation Bridge", ""] + _table(["Item", "Value"], rows)
+    takeaway = _text(_dict(data.get("prose")).get("valuation_bridge_takeaway"))
+    if takeaway:
+        lines.extend(["", takeaway])
+    return lines
 
 
 def _terminal_value_section(data: dict) -> list[str]:
@@ -1000,7 +1478,11 @@ def _terminal_value_section(data: dict) -> list[str]:
         rows.append(["PV terminal share of operating assets", _fmt_percent(pv_terminal / operating_assets * 100.0)])
     if not rows:
         return []
-    return ["## Terminal Value", ""] + _table(["Driver", "Value"], rows)
+    lines = ["## Terminal Value", ""] + _table(["Driver", "Value"], rows)
+    commentary = _text(_dict(data.get("prose")).get("terminal_value"))
+    if commentary:
+        lines.extend(["", commentary])
+    return lines
 
 
 def _anchor_explanation_text(item: dict) -> str:
@@ -1072,10 +1554,84 @@ def _guided_judgment_section(data: dict) -> list[str]:
         answer = _text(str(item.get("answer") or ""))
         if not question or not answer:
             continue
-        rows.append([question, _text(item.get("driver")).replace("_", " "), answer, _text(item.get("source"))])
+        rows.append([question, _text(item.get("driver")).replace("_", " "), answer, _human_label(_text(item.get("source")))])
     if not rows:
         return []
     return ["## Guided Judgment", ""] + _table(["Question", "Driver", "Answer", "Source"], rows)
+
+
+def _values_match(selected, effective) -> bool:
+    selected_number = _number(selected)
+    effective_number = _number(effective)
+    if selected_number is not None and effective_number is not None:
+        return abs(selected_number - effective_number) <= max(1e-9, abs(effective_number) * 1e-9)
+    return selected == effective
+
+
+def _selected_and_applied_section(data: dict) -> list[str]:
+    revealed = _revealed_thesis(data)
+    assumptions = _assumption_buckets(data)
+    effective = _dict(assumptions.get("effective"))
+    requested = _dict(assumptions.get("requested"))
+    unsupported = _dict(assumptions.get("unsupported"))
+    judgments = {
+        _text(item.get("question_id")): item
+        for item in _list(data.get("guided_judgment"))
+        if isinstance(item, dict) and _text(item.get("question_id"))
+    }
+    rows: list[list[str]] = []
+    for decision in _list(revealed.get("decisions")):
+        if not isinstance(decision, dict):
+            continue
+        judgment = _dict(judgments.get(_text(decision.get("question_id"))))
+        question = _text(decision.get("framing_question")) or _text(judgment.get("question"))
+        choice = _text(decision.get("selected_choice")) or _text(judgment.get("selected_choice"))
+        mapping = _dict(decision.get("mapped_effect"))
+        field = _text(mapping.get("field")) or _text(judgment.get("applied_field"))
+        selected_value = mapping.get("value")
+        if selected_value in (None, ""):
+            selected_value = judgment.get("applied_value")
+        selected = _render_value(selected_value)
+        status = _text(mapping.get("status")) or "unmapped"
+        recorded_status = _text(judgment.get("selected_vs_applied_status"))
+        applied = ""
+        if "not_applied" in recorded_status:
+            status_labels = {
+                "selected_default_report_only_not_applied": "report-only selection",
+                "selected_default_not_applied_preserved_service_value": "service value preserved",
+            }
+            applied = "Not applied: " + status_labels.get(recorded_status, _human_label(recorded_status).lower())
+        elif "applied_to_final_recalculation" in recorded_status:
+            if field not in effective:
+                applied = "Selected; final application not confirmed"
+            elif selected_value not in (None, "") and not _values_match(selected_value, effective[field]):
+                final_value = effective[field]
+                applied = f"Not applied as selected; effective value is {_render_value(final_value)}"
+            else:
+                applied = f"Applied: {_render_value(effective[field])}"
+        elif field in unsupported:
+            entry = _dict(unsupported.get(field))
+            reason = _text(entry.get("status") or entry.get("reason") or entry.get("message"))
+            applied = f"Not applied{f': {reason}' if reason else ''}"
+        elif field in effective:
+            if field not in requested:
+                applied = f"Not applied: service value preserved at {_render_value(effective[field])}"
+            elif selected_value not in (None, "") and not _values_match(selected_value, effective[field]):
+                applied = f"Not applied as selected; effective value is {_render_value(effective[field])}"
+            else:
+                applied = f"Applied: {_render_value(effective[field])}"
+        elif status in {"report_only_user_judgment", "unsupported_or_unmapped", "unmapped"} or not field:
+            applied = f"Not applied: {status.replace('_', ' ')}"
+        else:
+            applied = "Selected; final application not confirmed"
+        if question:
+            rows.append([question, choice, field.replace("_", " "), selected, applied])
+    if not rows:
+        return []
+    return ["## Selected And Applied Assumptions", ""] + _table(
+        ["Question", "Choice", "Assumption", "Selected value", "Final application"],
+        rows,
+    )
 
 
 def _data_limits_section(data: dict) -> list[str]:
@@ -1129,6 +1685,8 @@ def _basis_warning_items(data: dict) -> list[str]:
     deduped: list[str] = []
     for warning in warnings:
         clean = " ".join(warning.split())
+        if re.fullmatch(r"[a-z0-9]+(?:_[a-z0-9]+)+", clean):
+            clean = _human_label(clean)
         key = clean.lower()
         if clean and key not in seen:
             deduped.append(clean)
@@ -1155,7 +1713,8 @@ def _what_would_change_section(data: dict, prose: dict) -> list[str]:
                 continue
             driver = _text(item.get("driver")).replace("_", " ")
             rows.append(f"- {driver}: {falsifier}" if driver else f"- {falsifier}")
-        return ["## What Would Change The View", ""] + rows if rows else []
+        if rows:
+            return ["## What Would Change The View", ""] + rows
     value = prose.get("what_would_change_the_view")
     if value in (None, ""):
         value = prose.get("metrics_to_monitor")
@@ -1163,7 +1722,14 @@ def _what_would_change_section(data: dict, prose: dict) -> list[str]:
         value = data.get("metrics_to_monitor") or data.get("what_would_change_the_view")
     if isinstance(value, str):
         body = _text(value)
-        return ["## What Would Change The View", "", body] if body else []
+        if not body:
+            return []
+        origin = (
+            "Author-supplied monitoring analysis; these points were not recorded as user-selected falsifiers."
+            if revealed
+            else "Author-supplied monitoring analysis."
+        )
+        return ["## What Would Change The View", "", origin, "", body]
     rows: list[str] = []
     if isinstance(value, list):
         for item in value:
@@ -1180,7 +1746,12 @@ def _what_would_change_section(data: dict, prose: dict) -> list[str]:
                     rows.append(f"- {text}")
     if not rows:
         return []
-    return ["## What Would Change The View", ""] + rows
+    origin = (
+        "Author-supplied monitoring analysis; these points were not recorded as user-selected falsifiers."
+        if revealed
+        else "Author-supplied monitoring analysis."
+    )
+    return ["## What Would Change The View", "", origin, ""] + rows
 
 
 def _sources_section(data: dict) -> list[str]:
@@ -1202,44 +1773,6 @@ def _sources_section(data: dict) -> list[str]:
     return ["## Sources", ""] + entries
 
 
-def _audit_section(data: dict) -> list[str]:
-    audit = data.get("audit")
-    if not isinstance(audit, dict):
-        return []
-    rows: list[list[str]] = []
-    workflow_state = audit.get("workflow_state")
-    if isinstance(workflow_state, dict):
-        gates = workflow_state.get("gates")
-        if isinstance(gates, dict):
-            for gate, entry in sorted(gates.items()):
-                if not isinstance(entry, dict):
-                    continue
-                status = _text(entry.get("status"))
-                detail = _text(entry.get("outcome"))
-                if _text(entry.get("reason")):
-                    detail = f"{detail} ({_text(entry.get('reason'))})".strip()
-                rows.append([f"Gate: {gate.replace('_', ' ')}", " ".join(part for part in [status, detail] if part)])
-        if _text(workflow_state.get("run_id")):
-            rows.append(["Run", _text(workflow_state.get("run_id"))])
-    existing_labels = {row[0] for row in rows}
-    for key, label in (
-        ("evidence_review", "Evidence review"),
-        ("guided_refinement", "Guided refinement"),
-        ("source_class", "Source class"),
-        ("skill_version", "Skill version"),
-        ("service_version", "Service version"),
-        ("mcp_version", "MCP version"),
-        ("run_id", "Run"),
-    ):
-        value = _text(str(audit.get(key) or ""))
-        if value and label not in existing_labels:
-            rows.append([label, value])
-            existing_labels.add(label)
-    if not rows:
-        return []
-    return ["## Audit", ""] + _table(["Item", "Status"], rows)
-
-
 def build_report_markdown(data: dict) -> str:
     company = _text(data.get("company")) or _text(data.get("ticker")) or "Valuation"
     title = _text(data.get("title")) or f"{company} Valuation Report"
@@ -1250,14 +1783,9 @@ def build_report_markdown(data: dict) -> str:
     if valuation_view:
         sections.append(["## Valuation View", ""] + valuation_view)
 
-    revealed_section = _revealed_investment_thesis_section(data)
-    if revealed_section:
-        sections.append(revealed_section)
-    else:
-        for key, heading in OPENING_PROSE_SECTIONS:
-            section = _prose_text_section(prose, key, heading)
-            if section:
-                sections.append(section)
+    thesis_section = _investment_thesis_section(data, prose)
+    if thesis_section:
+        sections.append(thesis_section)
 
     section = _framing_questions_section(data, prose)
     if section:
@@ -1271,10 +1799,14 @@ def build_report_markdown(data: dict) -> str:
     if section:
         sections.append(section)
 
-    for key, heading in PROSE_SECTIONS:
-        section = _prose_text_section(prose, key, heading)
-        if section:
-            sections.append(section)
+    analysis_sections = _analysis_sections(data, prose)
+    if analysis_sections:
+        sections.extend(analysis_sections)
+    else:
+        for key, heading in PROSE_SECTIONS:
+            section = _prose_text_section(prose, key, heading)
+            if section:
+                sections.append(section)
 
     terminal_table = _terminal_value_section(data)
     if not terminal_table:
@@ -1290,6 +1822,7 @@ def build_report_markdown(data: dict) -> str:
         _projection_walk_section,
         _valuation_bridge_section,
         _key_assumptions_section,
+        _selected_and_applied_section,
         _guided_judgment_section,
     ):
         section = builder(data)
@@ -1310,14 +1843,17 @@ def build_report_markdown(data: dict) -> str:
     if section:
         sections.append(section)
 
+    section = _evidence_register_section(data)
+    if section:
+        sections.append(section)
+
     bottom_line = _text(prose.get("bottom_line"))
     if bottom_line:
         sections.append(["## Bottom Line", "", bottom_line])
 
-    for builder in (_sources_section, _audit_section):
-        section = builder(data)
-        if section:
-            sections.append(section)
+    section = _sources_section(data)
+    if section:
+        sections.append(section)
 
     lines: list[str] = [f"# {title}", "", NO_ADVICE_LINE, ""]
     for section in sections:
@@ -1360,6 +1896,10 @@ def main() -> int:
 
     raw = args.input.read_text(encoding="utf-8") if args.input else sys.stdin.read()
     data = json.loads(raw)
+    structure_errors = validate_report_structure(data)
+    if structure_errors:
+        print(json.dumps({"ok": False, "reason": "report_structure_errors", "findings": structure_errors}, indent=2))
+        return 1
     prose_number_errors = validate_model_prose_numbers(data)
     if prose_number_errors:
         print(json.dumps({"ok": False, "reason": "prose_number_errors", "findings": prose_number_errors}, indent=2))

@@ -1628,6 +1628,8 @@ def test_segment_level_default_uses_segment_base_anchor_and_merges_segment_rows(
 
 def test_semantic_fork_supersedes_same_driver_generic_card_and_preserves_stories():
     evidence = _framing_evidence()
+    evidence[0]["model_action"] = "report explanation only"
+    evidence[0]["allowed_to_affect_autonomous_recalculation"] = "false"
     plan = build_guided_question_plan(
         {
             "company": "InfraCo",
@@ -1655,6 +1657,9 @@ def test_semantic_fork_supersedes_same_driver_generic_card_and_preserves_stories
     assert question["causal_question"] == _framing_fork()["causal_question"]
     assert question["supporting_evidence_refs"] == ["supporting-fact"]
     assert question["opposing_evidence_refs"] == ["opposing-fact"]
+    assert question["evidence_used"][0]["evidence_id"] == "supporting-fact"
+    assert question["evidence_used"][0]["model_action"] == "report explanation only"
+    assert question["evidence_used"][0]["allowed_to_affect_autonomous_recalculation"] is False
     choices = {choice["label"]: choice for choice in question["bounded_choices"]}
     assert [(choices[label]["story"], choices[label]["falsifier"]) for label in "ABC"] == [
         (option["story"], option["falsifier"]) for option in _framing_fork()["options"]
